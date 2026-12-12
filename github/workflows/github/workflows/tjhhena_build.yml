@@ -1,0 +1,796 @@
+name: Build NotiLog APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/notilog/app
+          mkdir -p app/src/main/res/mipmap-nodpi
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "NotiLog"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.notilog.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.notilog.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="سجل الإشعارات"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".NotifService"
+                      android:exported="true"
+                      android:label="سجل الإشعارات"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/notilog/app/Db.kt <<'EOF'
+          package com.notilog.app
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.database.DatabaseUtils
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+
+          // flag: 0 عادي | 1 اتمسحت | 2 نسخة معدّلة (تخمين) | 3 النسخة الأصلية قبل التعديل
+          data class Entry(
+              val id: Long,
+              val pkg: String,
+              val app: String,
+              val title: String,
+              val body: String,
+              val time: Long,
+              val flag: Int
+          )
+
+          fun isDeletedText(body: String): Boolean {
+              val b = body.lowercase()
+              return b.contains("message was deleted") ||
+                  b.contains("deleted this message") ||
+                  body.contains("تم حذف هذه الرسالة") ||
+                  body.contains("تم حذف الرسالة") ||
+                  body.contains("حذف هذه الرسالة")
+          }
+
+          fun looksEdited(old: String, new: String): Boolean {
+              if (old == new) return false
+              val m = minOf(old.length, new.length)
+              if (m < 6) return false
+              var p = 0
+              while (p < m && old[p] == new[p]) p++
+              var s = 0
+              while (s < m - p && old[old.length - 1 - s] == new[new.length - 1 - s]) s++
+              return (p + s) * 100 >= m * 60
+          }
+
+          class Db(ctx: Context) : SQLiteOpenHelper(ctx, "log.db", null, 2) {
+
+              companion object {
+                  private var inst: Db? = null
+
+                  @Synchronized
+                  fun get(c: Context): Db {
+                      var d = inst
+                      if (d == null) {
+                          d = Db(c.applicationContext)
+                          inst = d
+                      }
+                      return d
+                  }
+              }
+
+              private val lastDel = HashMap<String, Long>()
+
+              override fun onCreate(db: SQLiteDatabase) {
+                  db.execSQL("CREATE TABLE n (id INTEGER PRIMARY KEY AUTOINCREMENT, pkg TEXT, app TEXT, title TEXT, body TEXT, time INTEGER, flag INTEGER DEFAULT 0)")
+              }
+
+              override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                  if (oldVersion < 2) {
+                      db.execSQL("ALTER TABLE n ADD COLUMN flag INTEGER DEFAULT 0")
+                  }
+              }
+
+              private fun insert(db: SQLiteDatabase, pkg: String, app: String, title: String, body: String, time: Long, flag: Int) {
+                  val v = ContentValues()
+                  v.put("pkg", pkg)
+                  v.put("app", app)
+                  v.put("title", title)
+                  v.put("body", body)
+                  v.put("time", time)
+                  v.put("flag", flag)
+                  db.insert("n", null, v)
+              }
+
+              @Synchronized
+              fun add(pkg: String, app: String, title: String, body: String, time: Long) {
+                  val db = writableDatabase
+                  val key = pkg + "|" + title
+
+                  // إشعار "الرسالة اتمسحت": نعلّم آخر رسالة محفوظة من نفس المحادثة
+                  if (isDeletedText(body)) {
+                      val last = lastDel[key]
+                      lastDel[key] = time
+                      if (last != null && time - last < 15000) return
+                      val c = db.rawQuery(
+                          "SELECT id FROM n WHERE pkg=? AND title=? AND flag <> 1 ORDER BY id DESC LIMIT 1",
+                          arrayOf(pkg, title)
+                      )
+                      var target = -1L
+                      if (c.moveToFirst()) target = c.getLong(0)
+                      c.close()
+                      if (target > 0) {
+                          db.execSQL("UPDATE n SET flag=1 WHERE id=?", arrayOf<Any>(target))
+                      } else {
+                          insert(db, pkg, app, title, body, time, 1)
+                      }
+                      return
+                  }
+
+                  val c = db.rawQuery(
+                      "SELECT id, body, time FROM n WHERE pkg=? AND title=? ORDER BY id DESC LIMIT 3",
+                      arrayOf(pkg, title)
+                  )
+                  var dup = false
+                  var editedOf = -1L
+                  var first = true
+                  while (c.moveToNext()) {
+                      val pb = c.getString(1) ?: ""
+                      val pt = c.getLong(2)
+                      if (pb == body && time - pt < 10000) dup = true
+                      if (first) {
+                          if (pb != body && time - pt < 900000 && looksEdited(pb, body)) {
+                              editedOf = c.getLong(0)
+                          }
+                          first = false
+                      }
+                  }
+                  c.close()
+                  if (dup) return
+
+                  insert(db, pkg, app, title, body, time, if (editedOf > 0) 2 else 0)
+                  if (editedOf > 0) {
+                      db.execSQL("UPDATE n SET flag=3 WHERE id=? AND flag=0", arrayOf<Any>(editedOf))
+                  }
+              }
+
+              @Synchronized
+              fun list(q: String, filter: Int): ArrayList<Entry> {
+                  val res = ArrayList<Entry>()
+                  val db = readableDatabase
+                  val conds = ArrayList<String>()
+                  val args = ArrayList<String>()
+                  if (q.isNotBlank()) {
+                      conds.add("(title LIKE ? OR body LIKE ? OR app LIKE ?)")
+                      val l = "%" + q.trim() + "%"
+                      args.add(l)
+                      args.add(l)
+                      args.add(l)
+                  }
+                  if (filter == 1) conds.add("flag = 1")
+                  if (filter == 2) conds.add("flag IN (2,3)")
+                  val where = if (conds.isEmpty()) "" else " WHERE " + conds.joinToString(" AND ")
+                  val c = db.rawQuery(
+                      "SELECT id, pkg, app, title, body, time, flag FROM n" + where + " ORDER BY id DESC LIMIT 500",
+                      args.toTypedArray()
+                  )
+                  while (c.moveToNext()) {
+                      res.add(
+                          Entry(
+                              c.getLong(0),
+                              c.getString(1) ?: "",
+                              c.getString(2) ?: "",
+                              c.getString(3) ?: "",
+                              c.getString(4) ?: "",
+                              c.getLong(5),
+                              c.getInt(6)
+                          )
+                      )
+                  }
+                  c.close()
+                  return res
+              }
+
+              @Synchronized
+              fun counts(): IntArray {
+                  val db = readableDatabase
+                  val a = DatabaseUtils.queryNumEntries(db, "n").toInt()
+                  val d = DatabaseUtils.queryNumEntries(db, "n", "flag = 1").toInt()
+                  val e = DatabaseUtils.queryNumEntries(db, "n", "flag IN (2,3)").toInt()
+                  return intArrayOf(a, d, e)
+              }
+
+              @Synchronized
+              fun del(id: Long) {
+                  writableDatabase.delete("n", "id=?", arrayOf(id.toString()))
+              }
+
+              @Synchronized
+              fun clear() {
+                  writableDatabase.delete("n", null, null)
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/notilog/app/NotifService.kt <<'EOF'
+          package com.notilog.app
+
+          import android.app.Notification
+          import android.os.Handler
+          import android.os.Looper
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+
+          class NotifService : NotificationListenerService() {
+
+              companion object {
+                  @Volatile
+                  var instance: NotifService? = null
+
+                  @Volatile
+                  var onNew: (() -> Unit)? = null
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+
+              override fun onListenerConnected() {
+                  super.onListenerConnected()
+                  instance = this
+              }
+
+              override fun onListenerDisconnected() {
+                  super.onListenerDisconnected()
+                  if (instance === this) instance = null
+              }
+
+              override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  try {
+                      if (sbn.packageName == packageName) return
+                      if (sbn.isOngoing) return
+                      val n = sbn.notification ?: return
+                      if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+
+                      val ex = n.extras ?: return
+                      val title = ex.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+                      val text = ex.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+                      val big = ex.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() ?: ""
+                      val body = if (big.length > text.length) big else text
+                      if (title.isBlank() && body.isBlank()) return
+
+                      val app = try {
+                          val pm = packageManager
+                          pm.getApplicationLabel(pm.getApplicationInfo(sbn.packageName, 0)).toString()
+                      } catch (e: Exception) {
+                          sbn.packageName
+                      }
+
+                      Db.get(this).add(sbn.packageName, app, title, body, System.currentTimeMillis())
+                      main.post { onNew?.invoke() }
+                  } catch (e: Exception) {
+                      // نتجاهل أي إشعار بايظ ونكمّل
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/notilog/app/MainActivity.kt <<'EOF'
+          package com.notilog.app
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+
+              private val cBg = 0xFF0B0F1A.toInt()
+              private val cCard = 0xFF151B2D.toInt()
+              private val cCard2 = 0xFF1F2842.toInt()
+              private val cStroke = 0xFF2A3452.toInt()
+              private val cMuted = 0xFF8D97B3.toInt()
+              private val cAccent = 0xFF4C8DFF.toInt()
+              private val cRed = 0xFFFF6B72.toInt()
+              private val cRedBg = 0xFF2B1419.toInt()
+              private val cAmber = 0xFFF5B83D.toInt()
+              private val cAmberBg = 0xFF292212.toInt()
+
+              private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+              private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+              private lateinit var db: Db
+              private lateinit var adapter: BaseAdapter
+              private lateinit var search: EditText
+              private lateinit var banner: TextView
+              private lateinit var emptyTv: TextView
+              private lateinit var numAll: TextView
+              private lateinit var numDel: TextView
+              private lateinit var numEdit: TextView
+              private lateinit var chipAll: LinearLayout
+              private lateinit var chipDel: LinearLayout
+              private lateinit var chipEdit: LinearLayout
+
+              private val data = ArrayList<Entry>()
+              private var filter = 0
+
+              // ---------- helpers ----------
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun roundBg(color: Int, r: Int): GradientDrawable =
+                  GradientDrawable().apply {
+                      setColor(color)
+                      cornerRadius = dp(r).toFloat()
+                  }
+
+              private fun cardBg(color: Int, r: Int): GradientDrawable =
+                  roundBg(color, r).apply { setStroke(dp(1), cStroke) }
+
+              private fun lp(w: Int, h: Int, top: Int = 0): LinearLayout.LayoutParams =
+                  LinearLayout.LayoutParams(w, h).apply { topMargin = dp(top) }
+
+              private fun tv(t: String, size: Float, color: Int = Color.WHITE, bold: Boolean = false, grav: Int = Gravity.START): TextView =
+                  TextView(this).apply {
+                      text = t
+                      textSize = size
+                      setTextColor(color)
+                      if (bold) typeface = Typeface.DEFAULT_BOLD
+                      gravity = grav
+                  }
+
+              private fun colorFor(pkg: String): Int {
+                  val p = pkg.lowercase()
+                  if (p.contains("whatsapp")) return 0xFF25D366.toInt()
+                  if (p.contains("telegram")) return 0xFF2AABEE.toInt()
+                  if (p.contains("messenger") || p.contains("facebook")) return 0xFF0A7CFF.toInt()
+                  if (p.contains("instagram")) return 0xFFE1306C.toInt()
+                  if (p.contains("tiktok")) return 0xFFFE2C55.toInt()
+                  val pal = intArrayOf(
+                      0xFF7B3FF2.toInt(), 0xFF2E9E6B.toInt(), 0xFFE08A1E.toInt(),
+                      0xFF3B6EF5.toInt(), 0xFFD9467A.toInt()
+                  )
+                  return pal[(pkg.hashCode() and 0x7fffffff) % pal.size]
+              }
+
+              private fun timeText(t: Long): String {
+                  val now = Calendar.getInstance()
+                  val c = Calendar.getInstance()
+                  c.timeInMillis = t
+                  val hm = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(t))
+                  if (now.get(Calendar.YEAR) == c.get(Calendar.YEAR)) {
+                      val d = now.get(Calendar.DAY_OF_YEAR) - c.get(Calendar.DAY_OF_YEAR)
+                      if (d == 0) return "النهاردة  " + hm
+                      if (d == 1) return "إمبارح  " + hm
+                  }
+                  return SimpleDateFormat("dd/MM  HH:mm", Locale.getDefault()).format(Date(t))
+              }
+
+              private fun hasAccess(): Boolean {
+                  val s = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: return false
+                  return s.contains(packageName)
+              }
+
+              private fun openAccessSettings() {
+                  try {
+                      startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "مش عارف أفتح الإعدادات يا باشا", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              private fun styleChip(c: LinearLayout, on: Boolean) {
+                  val bg = roundBg(if (on) 0xFF1E3A78.toInt() else cCard, 14)
+                  bg.setStroke(dp(1), if (on) cAccent else cStroke)
+                  c.background = bg
+              }
+
+              private fun makeChip(label: String, num: TextView, f: Int): LinearLayout {
+                  val c = LinearLayout(this)
+                  c.orientation = LinearLayout.VERTICAL
+                  c.gravity = Gravity.CENTER
+                  c.setPadding(dp(6), dp(10), dp(6), dp(10))
+                  c.addView(num)
+                  c.addView(tv(label, 12f, cMuted, false, Gravity.CENTER))
+                  c.setOnClickListener {
+                      filter = f
+                      reload()
+                  }
+                  return c
+              }
+
+              private fun reload() {
+                  data.clear()
+                  data.addAll(db.list(search.text.toString(), filter))
+                  adapter.notifyDataSetChanged()
+                  val cnt = db.counts()
+                  numAll.text = cnt[0].toString()
+                  numDel.text = cnt[1].toString()
+                  numEdit.text = cnt[2].toString()
+                  styleChip(chipAll, filter == 0)
+                  styleChip(chipDel, filter == 1)
+                  styleChip(chipEdit, filter == 2)
+                  emptyTv.visibility = if (data.isEmpty()) View.VISIBLE else View.GONE
+                  emptyTv.text = when (filter) {
+                      1 -> "محدش مسح حاجة لسه 😅"
+                      2 -> "ولا رسالة اتعدّلت لحد دلوقتي"
+                      else -> "لسه مفيش حاجة محفوظة يا باشا..\nأول ما حد يبعتلك هتلاقيها هنا"
+                  }
+              }
+
+              private fun clearPhone() {
+                  val s = NotifService.instance
+                  if (s == null) {
+                      Toast.makeText(this, "الخدمة مش شغّالة، فعّل صلاحية الإشعارات الأول", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  try {
+                      s.cancelAllNotifications()
+                      Toast.makeText(this, "فضّينا إشعارات الموبايل ✅ والسجل لسه محفوظ", Toast.LENGTH_SHORT).show()
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "معرفتش أفضّي الإشعارات", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              private fun confirmClearLog() {
+                  AlertDialog.Builder(this)
+                      .setTitle("تفضّي السجل؟")
+                      .setMessage("كل الإشعارات المحفوظة هتتمسح ومفيش رجوع يا كبير. متأكد؟")
+                      .setPositiveButton("امسح") { _, _ ->
+                          db.clear()
+                          reload()
+                      }
+                      .setNegativeButton("لأ سيبه", null)
+                      .show()
+              }
+
+              private fun confirmDelete(e: Entry) {
+                  AlertDialog.Builder(this)
+                      .setTitle("مسح الإشعار")
+                      .setMessage("تمسح الإشعار ده من السجل؟")
+                      .setPositiveButton("امسح") { _, _ ->
+                          db.del(e.id)
+                          reload()
+                      }
+                      .setNegativeButton("لأ", null)
+                      .show()
+              }
+
+              // ---------- UI ----------
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = cBg
+                  window.navigationBarColor = cBg
+                  db = Db.get(this)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(cBg)
+                      layoutDirection = View.LAYOUT_DIRECTION_RTL
+                      setPadding(dp(16), dp(34), dp(16), dp(12))
+                  }
+
+                  // ---- header (الاسم: محمد مصري)
+                  val header = LinearLayout(this)
+                  header.orientation = LinearLayout.HORIZONTAL
+                  header.gravity = Gravity.CENTER_VERTICAL
+                  header.setPadding(dp(16), dp(16), dp(16), dp(16))
+                  val hBg = GradientDrawable(
+                      GradientDrawable.Orientation.LEFT_RIGHT,
+                      intArrayOf(0xFF3B6EF5.toInt(), 0xFF7B3FF2.toInt())
+                  )
+                  hBg.cornerRadius = dp(22).toFloat()
+                  header.background = hBg
+
+                  val av = tv("م", 24f, Color.WHITE, true, Gravity.CENTER)
+                  val avBg = GradientDrawable()
+                  avBg.shape = GradientDrawable.OVAL
+                  avBg.setColor(0x33FFFFFF)
+                  avBg.setStroke(dp(2), Color.WHITE)
+                  av.background = avBg
+                  header.addView(av, LinearLayout.LayoutParams(dp(54), dp(54)))
+
+                  val hCol = LinearLayout(this)
+                  hCol.orientation = LinearLayout.VERTICAL
+                  hCol.addView(tv("محمد مصري", 22f, Color.WHITE, true))
+                  hCol.addView(tv("سجل الإشعارات — رسايلك في أمان 🔒", 12f, 0xCCFFFFFF.toInt()))
+                  header.addView(hCol, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(14) })
+                  root.addView(header)
+
+                  // ---- إحصائيات + فلتر
+                  numAll = tv("0", 22f, Color.WHITE, true, Gravity.CENTER)
+                  numDel = tv("0", 22f, cRed, true, Gravity.CENTER)
+                  numEdit = tv("0", 22f, cAmber, true, Gravity.CENTER)
+                  chipAll = makeChip("المحفوظ", numAll, 0)
+                  chipDel = makeChip("اتمسحت", numDel, 1)
+                  chipEdit = makeChip("اتعدّلت", numEdit, 2)
+                  val stats = LinearLayout(this)
+                  stats.orientation = LinearLayout.HORIZONTAL
+                  stats.addView(chipAll, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(5) })
+                  stats.addView(chipDel, LinearLayout.LayoutParams(0, WRAP, 1f).apply {
+                      marginStart = dp(5)
+                      marginEnd = dp(5)
+                  })
+                  stats.addView(chipEdit, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(5) })
+                  root.addView(stats, lp(MATCH, WRAP, 12))
+
+                  // ---- بانر الصلاحية
+                  banner = tv("⚠️ لازم تدّيني صلاحية الإشعارات يا باشا — دوس هنا", 14f, Color.WHITE, true, Gravity.CENTER)
+                  banner.background = roundBg(0xFFD23C46.toInt(), 14)
+                  banner.setPadding(dp(12), dp(14), dp(12), dp(14))
+                  banner.setOnClickListener { openAccessSettings() }
+                  root.addView(banner, lp(MATCH, WRAP, 12))
+
+                  // ---- أزرار
+                  val b1 = tv("🧹 فضّي إشعارات الموبايل", 13f, Color.WHITE, true, Gravity.CENTER)
+                  b1.background = cardBg(cCard2, 12)
+                  b1.setPadding(dp(8), dp(12), dp(8), dp(12))
+                  b1.setOnClickListener { clearPhone() }
+                  val b2 = tv("🗑 فضّي السجل", 13f, Color.WHITE, true, Gravity.CENTER)
+                  b2.background = cardBg(cCard2, 12)
+                  b2.setPadding(dp(8), dp(12), dp(8), dp(12))
+                  b2.setOnClickListener { confirmClearLog() }
+                  val btns = LinearLayout(this)
+                  btns.orientation = LinearLayout.HORIZONTAL
+                  btns.addView(b1, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(6) })
+                  btns.addView(b2, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(6) })
+                  root.addView(btns, lp(MATCH, WRAP, 12))
+
+                  // ---- بحث
+                  search = EditText(this)
+                  search.hint = "🔎  دوّر في الرسايل والأسامي..."
+                  search.setHintTextColor(cMuted)
+                  search.setTextColor(Color.WHITE)
+                  search.textSize = 14f
+                  search.setSingleLine(true)
+                  search.background = cardBg(cCard, 14)
+                  search.setPadding(dp(14), dp(12), dp(14), dp(12))
+                  search.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(s: Editable?) {
+                          reload()
+                      }
+
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                  })
+                  root.addView(search, lp(MATCH, WRAP, 12))
+
+                  val tip = tv("دوس دوسة طويلة على أي إشعار عشان تمسحه من السجل", 11f, cMuted, false, Gravity.CENTER)
+                  tip.setPadding(0, dp(8), 0, dp(8))
+                  root.addView(tip)
+
+                  // ---- القايمة
+                  val lv = ListView(this)
+                  lv.divider = ColorDrawable(Color.TRANSPARENT)
+                  lv.dividerHeight = dp(8)
+                  lv.setSelector(ColorDrawable(Color.TRANSPARENT))
+                  lv.cacheColorHint = Color.TRANSPARENT
+                  adapter = object : BaseAdapter() {
+                      override fun getCount(): Int = data.size
+                      override fun getItem(position: Int): Any = data[position]
+                      override fun getItemId(position: Int): Long = data[position].id
+                      override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                          val e = data[position]
+                          val row = LinearLayout(this@MainActivity)
+                          row.orientation = LinearLayout.HORIZONTAL
+                          val rowColor = when (e.flag) {
+                              1 -> cRedBg
+                              2, 3 -> cAmberBg
+                              else -> cCard
+                          }
+                          row.background = cardBg(rowColor, 16)
+                          row.setPadding(dp(12), dp(12), dp(14), dp(12))
+
+                          val name = if (e.title.isNotBlank()) e.title else e.app
+                          val ch = name.trim().take(1)
+                          val av = tv(if (ch.isEmpty()) "؟" else ch, 18f, Color.WHITE, true, Gravity.CENTER)
+                          val avBg = GradientDrawable()
+                          avBg.shape = GradientDrawable.OVAL
+                          avBg.setColor(colorFor(e.pkg))
+                          av.background = avBg
+                          row.addView(av, LinearLayout.LayoutParams(dp(42), dp(42)))
+
+                          val col = LinearLayout(this@MainActivity)
+                          col.orientation = LinearLayout.VERTICAL
+
+                          val l1 = LinearLayout(this@MainActivity)
+                          l1.orientation = LinearLayout.HORIZONTAL
+                          l1.addView(tv(name, 15f, Color.WHITE, true), LinearLayout.LayoutParams(0, WRAP, 1f))
+                          l1.addView(tv(timeText(e.time), 11f, cMuted))
+                          col.addView(l1)
+
+                          col.addView(tv(e.app, 11f, colorFor(e.pkg), true))
+
+                          val bodyColor = if (e.flag == 1) 0xFFFFB4B8.toInt() else 0xFFD6DCEB.toInt()
+                          val body = tv(e.body, 14f, bodyColor)
+                          body.setPadding(0, dp(4), 0, 0)
+                          col.addView(body)
+
+                          if (e.flag != 0) {
+                              val btxt = when (e.flag) {
+                                  1 -> "🚫 اتمسحت من عند اللي بعتها.. بس إحنا لحقناها 😎"
+                                  2 -> "✏️ شكلها اتعدّلت (دي النسخة الجديدة)"
+                                  else -> "📝 دي النسخة الأصلية قبل ما تتعدّل"
+                              }
+                              val badge = tv(btxt, 11f, if (e.flag == 1) cRed else cAmber, true)
+                              badge.setPadding(dp(10), dp(5), dp(10), dp(5))
+                              badge.background = roundBg(if (e.flag == 1) 0xFF4A2128.toInt() else 0xFF4A3C17.toInt(), 8)
+                              col.addView(badge, lp(WRAP, WRAP, 8))
+                          }
+
+                          row.addView(col, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(12) })
+                          return row
+                      }
+                  }
+                  lv.adapter = adapter
+                  lv.setOnItemLongClickListener { _, _, p, _ ->
+                      if (p >= 0 && p < data.size) confirmDelete(data[p])
+                      true
+                  }
+
+                  emptyTv = tv("", 15f, cMuted, false, Gravity.CENTER)
+                  val holder = FrameLayout(this)
+                  holder.addView(lv, FrameLayout.LayoutParams(MATCH, MATCH))
+                  holder.addView(emptyTv, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.CENTER))
+                  root.addView(holder, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  banner.visibility = if (hasAccess()) View.GONE else View.VISIBLE
+                  NotifService.onNew = { reload() }
+                  reload()
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  NotifService.onNew = null
+              }
+          }
+          EOF
+
+      - name: Create app icon
+        run: |
+          pip install pillow
+          python3 - <<'PY'
+          from PIL import Image, ImageDraw
+          s = 512
+          im = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+          d = ImageDraw.Draw(im)
+          d.rounded_rectangle((0, 0, s, s), radius=110, fill=(59, 110, 245, 255))
+          w = (255, 255, 255, 255)
+          d.ellipse((156, 110, 356, 310), fill=w)
+          d.rectangle((156, 210, 356, 340), fill=w)
+          d.rounded_rectangle((120, 320, 392, 365), radius=22, fill=w)
+          d.ellipse((226, 372, 286, 432), fill=w)
+          im = im.resize((192, 192))
+          im.save("app/src/main/res/mipmap-nodpi/ic_launcher.png")
+          PY
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NotiLog-APK
+          path: app/build/outputs/apk/debug/*.apk
